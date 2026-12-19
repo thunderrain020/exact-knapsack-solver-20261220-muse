@@ -93,7 +93,9 @@ def _solve_mitm_tight_delta(items, W, best, D_sum):
     from itertools import accumulate, chain, compress, repeat
 
     shift = (D_sum + 1).bit_length()
-    modf = float(1 << shift)
+    mask = (1 << shift) - 1
+    Bf = float(1 << shift)
+    modf = Bf
     W_lim = float((W << shift) + D_sum)
 
     def values(s):
@@ -108,7 +110,7 @@ def _solve_mitm_tight_delta(items, W, best, D_sum):
 
     ordered = sorted(items, key=lambda it: it[0], reverse=True)
     built = []
-    for half in (ordered[0::2], ordered[1::2]):
+    for idx, half in enumerate((ordered[0::2], ordered[1::2])):
         s = [0.0]
         prev_len = 1
         for w, v in half:
@@ -119,25 +121,31 @@ def _solve_mitm_tight_delta(items, W, best, D_sum):
             if len(s) >= 32768 and len(s) >= prev_len * 2:
                 s = prune(s)
                 prev_len = len(s)
+        if idx == 1 and len(s) > 1:
+            D_R = sum(v - w for w, v in half)
+            if min(map(sub, s[1:], s[:-1])) < float((D_R + 1) << shift):
+                s = prune(s)
         built.append(s)
     L, R = built
-    if len(R) > len(L):
-        L, R = R, L
-    if not R or not L:
-        return best
-    from operator import add
-
-    L_env = list(accumulate(values(L), max))
-    R_vals = values(R)
-    lims = list(map(W_lim.__sub__, R))
-    ps = map(bisect_right, repeat(L), lims)
-    cand = int(max(map(add, R_vals,
-                       map(L_env.__getitem__, map(sub, ps, repeat(1))))))
-    return best if best >= cand else cand
+    thresh = float(best - D_sum) * Bf
+    next_r = iter(reversed(R)).__next__
+    rj = next_r()
+    for xl in L:
+        lim = W_lim - xl
+        while rj > lim:
+            rj = next_r()
+        s = xl + rj
+        if s > thresh:
+            si = int(s)
+            cand = (si >> shift) + (si & mask)
+            if cand > best:
+                best = cand
+                thresh = float(best - D_sum) * Bf
+    return best
 
 
 def _solve_mitm_general(items, W, tot_v, best):
-    from _bisect import bisect_left, bisect_right
+    from _bisect import bisect_left
     from operator import gt
     from itertools import accumulate, chain, compress
 
@@ -149,7 +157,7 @@ def _solve_mitm_general(items, W, tot_v, best):
         vs = list(map(mask.__and__, s))
         return list(compress(s, map(gt, vs, chain((-1,), accumulate(vs, max)))))
 
-    def build_pareto(half):
+    def build_pareto(half, need_final):
         s = [0]
         prev_len = 1
         for w, v in half:
@@ -160,25 +168,23 @@ def _solve_mitm_general(items, W, tot_v, best):
             if len(s) >= 16384 and len(s) >= prev_len * 2:
                 s = prune(s)
                 prev_len = len(s)
+        if need_final:
+            s = prune(s)
         return s
 
-    L = build_pareto(items[0::2])
-    R = build_pareto(items[1::2])
-    if len(R) > len(L):
-        L, R = R, L
-    if not R or not L:
-        return best
-    from operator import add, sub
-    from itertools import repeat
-
+    L = build_pareto(items[0::2], False)
+    R = build_pareto(items[1::2], True)
+    next_r = iter(reversed(R)).__next__
+    rj = next_r()
     W_top = W_packed - 1
-    L_env = list(accumulate(map(mask.__and__, L), max))
-    R_vals = list(map(mask.__and__, R))
-    lims = list(map(W_top.__sub__, R))
-    ps = map(bisect_right, repeat(L), lims)
-    cand = max(map(add, R_vals,
-                   map(L_env.__getitem__, map(sub, ps, repeat(1)))))
-    return best if best >= cand else cand
+    for x in L:
+        lim = W_top - x
+        while rj > lim:
+            rj = next_r()
+        cand = (x + rj) & mask
+        if cand > best:
+            best = cand
+    return best
 
 
 def solve_instance(n, W, ws_raw, vs_raw):

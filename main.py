@@ -7,7 +7,6 @@ class _Abort(Exception):
 
 def _solve_subset_sum(ws, W, tot_w):
     from math import gcd
-    from _bisect import bisect_right
 
     g = gcd(*ws)
     if g > 1:
@@ -22,33 +21,53 @@ def _solve_subset_sum(ws, W, tot_w):
             if dp >> W:
                 return W * g
         return (dp.bit_length() - 1) * g
-    ordered = sorted(ws, reverse=True)
-    use_float = tot_w < (1 << 53)
-    cap = float(W) if use_float else W
-    zero = 0.0 if use_float else 0
-    built = []
-    for part in (ordered[0::2], ordered[1::2]):
-        s = [zero]
-        for w in part:
-            x = float(w) if use_float else w
-            s += list(map(x.__add__, s))
-            if len(s) >= 16384:
-                s = list(filter(cap.__ge__, s))
-        s.sort()
-        del s[bisect_right(s, cap):]
-        built.append(s)
-    L, R = built
-    if len(R) > len(L):
-        L, R = R, L
-    if not R or not L:
-        return 0
-    from operator import sub
-    from itertools import repeat
+    from _bisect import bisect_right
 
-    lims = list(map(cap.__sub__, R))
-    ps = map(bisect_right, repeat(L), lims)
-    gap = min(map(sub, lims, map(L.__getitem__, map(sub, ps, repeat(1)))))
-    return int(cap - gap) * g
+    use_float = tot_w < (1 << 53)
+    if use_float:
+        arr = [float(w) for w in ws]
+        Wf = float(W)
+        zero = 0.0
+    else:
+        arr = ws
+        Wf = W
+        zero = 0
+
+    arr.sort(reverse=True)
+    n = len(arr)
+    mid = n >> 1
+
+    def build(half):
+        s = [zero]
+        for w in half:
+            lim = Wf - w
+            if lim < zero:
+                continue
+            if s[-1] <= lim:
+                s += list(map(w.__add__, s))
+            else:
+                idx = bisect_right(s, lim)
+                if idx == 0:
+                    continue
+                s += map(w.__add__, s[:idx])
+            s.sort()
+        return s
+
+    L = build(arr[:mid])
+    R = build(arr[mid:])
+
+    next_r = iter(reversed(R)).__next__
+    rj = next_r()
+    gap = Wf
+    for lim in map(Wf.__sub__, L):
+        while rj > lim:
+            rj = next_r()
+        d = lim - rj
+        if d < gap:
+            gap = d
+            if gap == zero:
+                break
+    return int(Wf - gap) * g
 
 
 def _solve_bitmask_delta_dp(ws, ds, W, g):
@@ -312,18 +331,9 @@ def solve_instance(n, W, ws_raw, vs_raw):
         return best if best >= cand else cand
     m2 = len(remaining)
 
-    from _bisect import bisect_right
-
-    rws = [w for w, v in remaining]
-    rvs = [v for w, v in remaining]
-    prefW = [0] * (m2 + 1)
-    prefV = [0] * (m2 + 1)
-    for i in range(m2):
-        prefW[i + 1] = prefW[i] + rws[i]
-        prefV[i + 1] = prefV[i] + rvs[i]
     best_rem = best - base
-    min_w2 = min(rws)
-    max_w2 = max(rws)
+    min_w2 = min(w for w, v in remaining)
+    max_w2 = max(w for w, v in remaining)
     fw0, fv0 = remaining[0]
     fwl, fvl = remaining[-1]
     if min_w2 * 10 >= max_w2 * 8 and fv0 * fwl * 100 <= fvl * fw0 * 105 and m2 <= 32:
@@ -333,25 +343,69 @@ def solve_instance(n, W, ws_raw, vs_raw):
     else:
         budget = 5000
 
-    def dfs(i, cap_left, val):
-        nonlocal best_rem, budget
-        budget -= 1
-        if budget < 0:
-            raise _Abort
-        j = bisect_right(prefW, prefW[i] + cap_left, i, m2 + 1) - 1
-        bound = val + prefV[j] - prefV[i]
-        if j < m2:
-            bound += ((cap_left - (prefW[j] - prefW[i])) * rvs[j]) // rws[j]
-            if bound <= best_rem:
-                return
-        else:
-            if bound > best_rem:
-                best_rem = bound
+    ws = [w for w, _ in remaining]
+    vs = [v for _, v in remaining]
+    rem_w = [0] * (m2 + 1)
+    rem_v = [0] * (m2 + 1)
+    min_w_arr = [rem_W + 1] * (m2 + 1)
+    rw = 0
+    rv = 0
+    mw = rem_W + 1
+    for i in range(m2 - 1, -1, -1):
+        wi = ws[i]
+        rw += wi
+        rv += vs[i]
+        if wi < mw:
+            mw = wi
+        rem_w[i] = rw
+        rem_v[i] = rv
+        min_w_arr[i] = mw
+
+    nodes = 0
+
+    def dfs(idx, cap, val):
+        nonlocal best_rem, nodes
+        if cap < min_w_arr[idx]:
+            if val > best_rem:
+                best_rem = val
             return
-        wi = rws[i]
-        if wi <= cap_left:
-            dfs(i + 1, cap_left - wi, val + rvs[i])
-        dfs(i + 1, cap_left, val)
+        while ws[idx] > cap:
+            idx += 1
+        nodes += 1
+        if nodes > budget:
+            raise _Abort
+        if rem_w[idx] <= cap:
+            tot = val + rem_v[idx]
+            if tot > best_rem:
+                best_rem = tot
+            return
+        c = cap
+        v = val
+        i = idx
+        while ws[i] <= c:
+            c -= ws[i]
+            v += vs[i]
+            i += 1
+        if v > best_rem:
+            best_rem = v
+        if c == 0:
+            return
+        ub = v + (c * vs[i]) // ws[i]
+        if ub <= best_rem:
+            return
+        if c >= min_w_arr[i + 1]:
+            dfs(i + 1, c, v)
+            if ub <= best_rem:
+                return
+        k = i - 1
+        while k >= idx:
+            c += ws[k]
+            v -= vs[k]
+            if v + rem_v[k + 1] > best_rem:
+                dfs(k + 1, c, v)
+                if ub <= best_rem:
+                    return
+            k -= 1
 
     try:
         dfs(0, rem_W, 0)

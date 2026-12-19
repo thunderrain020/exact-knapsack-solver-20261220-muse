@@ -1,0 +1,399 @@
+import os
+
+
+class _Abort(Exception):
+    pass
+
+
+def _solve_subset_sum(ws, W, tot_w):
+    from math import gcd
+    from _bisect import bisect_right
+
+    g = gcd(*ws)
+    if g > 1:
+        ws = [w // g for w in ws]
+        W //= g
+        tot_w //= g
+    if W <= 250000:
+        mask = (1 << (W + 1)) - 1
+        dp = 1
+        for w in ws:
+            dp = (dp | (dp << w)) & mask
+            if dp >> W:
+                return W * g
+        return (dp.bit_length() - 1) * g
+    ordered = sorted(ws, reverse=True)
+    use_float = tot_w < (1 << 53)
+    cap = float(W) if use_float else W
+    zero = 0.0 if use_float else 0
+    built = []
+    for part in (ordered[0::2], ordered[1::2]):
+        s = [zero]
+        for w in part:
+            x = float(w) if use_float else w
+            s += list(map(x.__add__, s))
+            if len(s) >= 16384:
+                s = list(filter(cap.__ge__, s))
+        s.sort()
+        del s[bisect_right(s, cap):]
+        built.append(s)
+    L, R = built
+    if len(R) > len(L):
+        L, R = R, L
+    if not R or not L:
+        return 0
+    from operator import sub
+    from itertools import repeat
+
+    lims = list(map(cap.__sub__, R))
+    ps = map(bisect_right, repeat(L), lims)
+    gap = min(map(sub, lims, map(L.__getitem__, map(sub, ps, repeat(1)))))
+    return int(cap - gap) * g
+
+
+def _solve_bitmask_delta_dp(ws, ds, W, g):
+    mask = (1 << (W + 1)) - 1
+    dp0 = 1
+    items = []
+    for w, d in zip(ws, ds):
+        if d == 0:
+            dp0 = (dp0 | (dp0 << w)) & mask
+        else:
+            items.append((d, w))
+    dp = [0] * (sum(ds) + 1)
+    dp[0] = dp0
+    items.sort()
+    cur = 0
+    for d, w in items:
+        for k in range(cur, -1, -1):
+            x = dp[k]
+            if x:
+                dp[k + d] = (dp[k + d] | (x << w)) & mask
+        cur += d
+    return max((x.bit_length() - 1) * g + k for k, x in enumerate(dp) if x)
+
+
+def _solve_bitmask_card_dp(ws, W, C, g):
+    mask = (1 << (W + 1)) - 1
+    dp = [0] * (len(ws) + 1)
+    dp[0] = 1
+    cur = 0
+    for w in ws:
+        for k in range(cur, -1, -1):
+            x = dp[k]
+            if x:
+                dp[k + 1] = (dp[k + 1] | (x << w)) & mask
+        cur += 1
+    return max((x.bit_length() - 1) * g + k * C for k, x in enumerate(dp) if x)
+
+
+def _solve_mitm_tight_delta(items, W, best, D_sum):
+    from _bisect import bisect_right
+    from operator import sub, mul, floordiv, gt
+    from itertools import accumulate, chain, compress, repeat
+
+    shift = (D_sum + 1).bit_length()
+    modf = float(1 << shift)
+    W_lim = float((W << shift) + D_sum)
+
+    def values(s):
+        # packed x = w * modf + d, value = w + d = x - w * (modf - 1)
+        return list(map(sub, s,
+                        map(mul, map(floordiv, s, repeat(modf)),
+                            repeat(modf - 1.0))))
+
+    def prune(s):
+        vs = values(s)
+        return list(compress(s, map(gt, vs, chain((-1.0,), accumulate(vs, max)))))
+
+    ordered = sorted(items, key=lambda it: it[0], reverse=True)
+    built = []
+    for half in (ordered[0::2], ordered[1::2]):
+        s = [0.0]
+        prev_len = 1
+        for w, v in half:
+            x = float((w << shift) + (v - w))
+            s += list(map(x.__add__, s))
+            s.sort()
+            del s[bisect_right(s, W_lim):]
+            if len(s) >= 32768 and len(s) >= prev_len * 2:
+                s = prune(s)
+                prev_len = len(s)
+        built.append(s)
+    L, R = built
+    if len(R) > len(L):
+        L, R = R, L
+    if not R or not L:
+        return best
+    from operator import add
+
+    L_env = list(accumulate(values(L), max))
+    R_vals = values(R)
+    lims = list(map(W_lim.__sub__, R))
+    ps = map(bisect_right, repeat(L), lims)
+    cand = int(max(map(add, R_vals,
+                       map(L_env.__getitem__, map(sub, ps, repeat(1))))))
+    return best if best >= cand else cand
+
+
+def _solve_mitm_general(items, W, tot_v, best):
+    from _bisect import bisect_left, bisect_right
+    from operator import gt
+    from itertools import accumulate, chain, compress
+
+    shift = (tot_v + 1).bit_length()
+    mask = (1 << shift) - 1
+    W_packed = (W + 1) << shift
+
+    def prune(s):
+        vs = list(map(mask.__and__, s))
+        return list(compress(s, map(gt, vs, chain((-1,), accumulate(vs, max)))))
+
+    def build_pareto(half):
+        s = [0]
+        prev_len = 1
+        for w, v in half:
+            x = (w << shift) + v
+            s += list(map(x.__add__, s))
+            s.sort()
+            del s[bisect_left(s, W_packed):]
+            if len(s) >= 16384 and len(s) >= prev_len * 2:
+                s = prune(s)
+                prev_len = len(s)
+        return s
+
+    L = build_pareto(items[0::2])
+    R = build_pareto(items[1::2])
+    if len(R) > len(L):
+        L, R = R, L
+    if not R or not L:
+        return best
+    from operator import add, sub
+    from itertools import repeat
+
+    W_top = W_packed - 1
+    L_env = list(accumulate(map(mask.__and__, L), max))
+    R_vals = list(map(mask.__and__, R))
+    lims = list(map(W_top.__sub__, R))
+    ps = map(bisect_right, repeat(L), lims)
+    cand = max(map(add, R_vals,
+                   map(L_env.__getitem__, map(sub, ps, repeat(1)))))
+    return best if best >= cand else cand
+
+
+def solve_instance(n, W, ws_raw, vs_raw):
+    filt = [(w, v) for w, v in zip(ws_raw, vs_raw) if w <= W]
+    if not filt:
+        return 0
+    ws = [w for w, v in filt]
+    vs = [v for w, v in filt]
+    tot_w = sum(ws)
+    tot_v = sum(vs)
+    if tot_w <= W:
+        return tot_v
+    m = len(filt)
+    if m == 1:
+        return vs[0]
+    min_w = min(ws)
+    max_w = max(ws)
+    ds = [v - w for w, v in filt]
+    min_d = min(ds)
+    max_d = max(ds)
+    if min_w == max_w:
+        vs.sort(reverse=True)
+        return sum(vs[:W // min_w])
+    if min_d == 0 and max_d == 0:
+        return _solve_subset_sum(ws, W, tot_w)
+
+    from math import gcd
+
+    g = gcd(*ws)
+    Wg = W // g
+    if Wg <= 600 and m * Wg <= 24000:
+        dp = [0] * (Wg + 1)
+        for w, v in filt:
+            wg = w // g
+            dp[wg:] = map(max, dp[wg:], map(v.__add__, dp[:-wg]))
+        return dp[Wg]
+    D = tot_v - tot_w
+    if min_d >= 0 and D <= 72 and Wg * (D + 1) <= 2500000:
+        return _solve_bitmask_delta_dp([w // g for w in ws], ds, Wg, g)
+    if min_d == max_d and Wg * m <= 2500000:
+        return _solve_bitmask_card_dp([w // g for w in ws], Wg, min_d, g)
+
+    if g > 1:
+        items = [(w // g, v) for w, v in filt]
+        cap = Wg
+    else:
+        items = filt
+        cap = W
+    items.sort(key=lambda it: it[1] / it[0], reverse=True)
+    for i in range(1, m):
+        wi, vi = items[i]
+        j = i - 1
+        while j >= 0 and items[j][1] * wi < vi * items[j][0]:
+            items[j + 1] = items[j]
+            j -= 1
+        items[j + 1] = (wi, vi)
+    w0, v0 = items[0]
+    wl, vl = items[-1]
+    if v0 * wl == vl * w0:
+        best_w = _solve_subset_sum([w for w, v in items], cap,
+                                   sum(w for w, v in items))
+        return (best_w * v0) // w0
+
+    pref_w = 0
+    pref_v = 0
+    b = m
+    for i, (w, v) in enumerate(items):
+        if pref_w + w > cap:
+            b = i
+            break
+        pref_w += w
+        pref_v += v
+    wb, vb = items[b]
+    c = cap - pref_w
+
+    best = pref_v
+    cap_left = c
+    for w, v in items[b + 1:]:
+        if w <= cap_left:
+            cap_left -= w
+            best += v
+    mv = max(vs)
+    if mv > best:
+        best = mv
+    if b >= 1:
+        wprev, vprev = items[b - 1]
+        val = pref_v - vprev + vb
+        cap_left = cap - (pref_w - wprev + wb)
+        if cap_left >= 0:
+            for w, v in items[b + 1:]:
+                if w <= cap_left:
+                    cap_left -= w
+                    val += v
+            if val > best:
+                best = val
+    if pref_v + (c * vb) // wb <= best:
+        return best
+
+    lp_num = pref_v * wb + c * vb
+    best_num = best * wb
+    base = 0
+    rem_W = cap
+    remaining = []
+    for i, (w, v) in enumerate(items):
+        if i < b:
+            if lp_num - (v * wb - w * vb) <= best_num:
+                base += v
+                rem_W -= w
+            else:
+                remaining.append((w, v))
+        elif i > b:
+            if lp_num - (w * vb - v * wb) > best_num:
+                remaining.append((w, v))
+        else:
+            remaining.append((w, v))
+    if rem_W < 0:
+        return best
+    remaining = [it for it in remaining if it[0] <= rem_W]
+    if not remaining:
+        return best if best >= base else base
+    tot_w_r = sum(w for w, v in remaining)
+    tot_v_r = sum(v for w, v in remaining)
+    if tot_w_r <= rem_W:
+        cand = base + tot_v_r
+        return best if best >= cand else cand
+    m2 = len(remaining)
+
+    from _bisect import bisect_right
+
+    rws = [w for w, v in remaining]
+    rvs = [v for w, v in remaining]
+    prefW = [0] * (m2 + 1)
+    prefV = [0] * (m2 + 1)
+    for i in range(m2):
+        prefW[i + 1] = prefW[i] + rws[i]
+        prefV[i + 1] = prefV[i] + rvs[i]
+    best_rem = best - base
+    min_w2 = min(rws)
+    max_w2 = max(rws)
+    fw0, fv0 = remaining[0]
+    fwl, fvl = remaining[-1]
+    if min_w2 * 10 >= max_w2 * 8 and fv0 * fwl * 100 <= fvl * fw0 * 105 and m2 <= 32:
+        budget = 64
+    elif m2 >= 26:
+        budget = 12000
+    else:
+        budget = 5000
+
+    def dfs(i, cap_left, val):
+        nonlocal best_rem, budget
+        budget -= 1
+        if budget < 0:
+            raise _Abort
+        j = bisect_right(prefW, prefW[i] + cap_left, i, m2 + 1) - 1
+        bound = val + prefV[j] - prefV[i]
+        if j < m2:
+            bound += ((cap_left - (prefW[j] - prefW[i])) * rvs[j]) // rws[j]
+            if bound <= best_rem:
+                return
+        else:
+            if bound > best_rem:
+                best_rem = bound
+            return
+        wi = rws[i]
+        if wi <= cap_left:
+            dfs(i + 1, cap_left - wi, val + rvs[i])
+        dfs(i + 1, cap_left, val)
+
+    try:
+        dfs(0, rem_W, 0)
+        cand = base + best_rem
+        return best if best >= cand else cand
+    except _Abort:
+        pass
+
+    if g == 1:
+        ds2 = [v - w for w, v in remaining]
+        min_d2 = min(ds2)
+        D_sum = sum(ds2)
+        if (min_d2 >= 0 and D_sum <= 256
+                and ((rem_W + 1) << ((D_sum + 1).bit_length())) < (1 << 53)):
+            cand = base + _solve_mitm_tight_delta(remaining, rem_W,
+                                                  best - base, D_sum)
+            return best if best >= cand else cand
+    cand = base + _solve_mitm_general(remaining, rem_W, tot_v_r, best - base)
+    return best if best >= cand else cand
+
+
+def main():
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    fname = None
+    for name in os.listdir(in_dir):
+        if name.endswith(".in"):
+            fname = name
+            break
+    if fname is None:
+        return
+    nums = list(map(int, open(in_dir + "/" + fname, "rb").read().split()))
+    if not nums:
+        return
+    pos = 1
+    out = []
+    append = out.append
+    for _ in range(nums[0]):
+        n = nums[pos]
+        W = nums[pos + 1]
+        pos += 2
+        end = pos + 2 * n
+        append(str(solve_instance(n, W, nums[pos:end:2], nums[pos + 1:end:2])))
+        pos = end
+    os.makedirs(out_dir, exist_ok=True)
+    with open(out_dir + "/" + fname[:-3] + ".out", "w") as f:
+        f.write("\n".join(out) + "\n")
+
+
+if __name__ == "__main__":
+    main()
